@@ -1,0 +1,142 @@
+name: build
+
+# Manual only: Actions tab -> build -> Run workflow -> type the version (x.y.z).
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to build (x.y.z), e.g. 9.0.24"
+        required: true
+        default: "9.0.24"
+
+permissions:
+  contents: write
+
+jobs:
+  # ---------------------------------------------------------------- Windows
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Unpack build source
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build | Out-Null
+          Expand-Archive -Path desktop/win-build-source-9.0.23.zip -DestinationPath build -Force
+
+      - name: Set version, installer name and update feed
+        shell: pwsh
+        run: |
+          $v = "${{ github.event.inputs.version }}"
+          $p = "build/package.json"
+          $j = Get-Content $p -Raw | ConvertFrom-Json
+          $j.version = $v
+          $j.build.win | Add-Member -NotePropertyName artifactName -NotePropertyValue "MYE_N-windows-setup-`${version}.exe" -Force
+          $j.build.win | Add-Member -NotePropertyName signAndEditExecutable -NotePropertyValue $false -Force
+          $j.build | Add-Member -NotePropertyName publish -NotePropertyValue @(@{ provider = "generic"; url = "https://github.com/mye-svg/mye-med-installers/releases/download/win-latest" }) -Force
+          $j | ConvertTo-Json -Depth 20 | Set-Content $p -Encoding UTF8
+          # the updater feed is hardcoded in main.js as well
+          (Get-Content build/main.js -Raw).Replace('github.com/mye-svg/mye-med/releases/download/win-latest','github.com/mye-svg/mye-med-installers/releases/download/win-latest') | Set-Content build/main.js -NoNewline
+
+      - name: Install and build
+        working-directory: build
+        run: |
+          npm install --no-audit --no-fund
+          npx electron-builder --win --x64 --publish never
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-${{ github.event.inputs.version }}
+          path: |
+            build/dist/*.exe
+            build/dist/*.blockmap
+            build/dist/latest.yml
+
+      - name: Draft release (review before publishing)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.event.inputs.version }}
+          name: MYE_N ${{ github.event.inputs.version }} (draft)
+          draft: true
+          files: |
+            build/dist/*.exe
+            build/dist/*.blockmap
+            build/dist/latest.yml
+
+  # -------------------------------------------------------------------- APK
+  # Needs the Android project source in android/ (gradle + capacitor config + assets).
+  # Until that exists this job stops after the check step with a clear message.
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check for the Android project
+        id: check
+        run: |
+          if [ -f android/build.gradle ] || [ -f android/build.gradle.kts ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::android/build.gradle not found - add the Android project source to android/ first"
+          fi
+
+      - uses: actions/setup-java@v4
+        if: steps.check.outputs.ok == 'true'
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: android-actions/setup-android@v3
+        if: steps.check.outputs.ok == 'true'
+
+      - name: Decode keystore
+        if: steps.check.outputs.ok == 'true'
+        run: |
+          echo "${{ secrets.ANDROID_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/release.keystore"
+          cat > android/keystore.properties <<EOF
+          storeFile=$RUNNER_TEMP/release.keystore
+          storePassword=${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
+          keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
+          EOF
+
+      - name: Set versionCode / versionName
+        if: steps.check.outputs.ok == 'true'
+        run: |
+          V="${{ github.event.inputs.version }}"
+          CODE=$(python3 -c "v='$V'.split('.');print(int(v[0])*10000+int(v[1])*100+int(v[2]))")
+          sed -i "s/versionCode .*/versionCode $CODE/" android/app/build.gradle || true
+          sed -i "s/versionName .*/versionName \"$V\"/" android/app/build.gradle || true
+          echo "versionCode=$CODE"
+
+      - name: Build release APK
+        if: steps.check.outputs.ok == 'true'
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          mkdir -p ../out
+          cp app/build/outputs/apk/release/*.apk "../out/mye-med-android-${{ github.event.inputs.version }}.apk"
+
+      - name: Upload APK
+        if: steps.check.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.version }}
+          path: out/*.apk
+
+      - name: Draft release with the APK
+        if: steps.check.outputs.ok == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ github.event.inputs.version }}
+          name: MYE_N ${{ github.event.inputs.version }} (draft)
+          draft: true
+          files: out/*.apk
