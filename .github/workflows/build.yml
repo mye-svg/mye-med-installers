@@ -13,51 +13,52 @@ permissions:
   contents: write
 
 jobs:
-  # ---------------------------------------------------------------- Windows
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
-
       - name: Unpack build source
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path build | Out-Null
           Expand-Archive -Path desktop/win-build-source-9.0.23.zip -DestinationPath build -Force
-
-      - name: Set version, installer name and update feed
+          if (Test-Path build/package.json) {
+            "ROOT=build" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } elseif (Test-Path build/winbuild/package.json) {
+            "ROOT=build/winbuild" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            Get-ChildItem -Recurse build | Select-Object -First 40 | Out-String | Write-Host
+            throw "package.json not found in the unpacked build source"
+          }
+      - name: Set version and installer name
         shell: pwsh
         run: |
           $v = "${{ github.event.inputs.version }}"
-          $p = "build/package.json"
+          $p = Join-Path $env:ROOT "package.json"
           $j = Get-Content $p -Raw | ConvertFrom-Json
           $j.version = $v
-          $j.build.win | Add-Member -NotePropertyName artifactName -NotePropertyValue "MYE_N-windows-setup-`${version}.exe" -Force
+          $j.build.win | Add-Member -NotePropertyName artifactName -NotePropertyValue ("MYE_N-windows-setup-{0}.exe" -f $v) -Force
           $j.build.win | Add-Member -NotePropertyName signAndEditExecutable -NotePropertyValue $false -Force
-          $j.build | Add-Member -NotePropertyName publish -NotePropertyValue @(@{ provider = "generic"; url = "https://github.com/mye-svg/mye-med-installers/releases/download/win-latest" }) -Force
           $j | ConvertTo-Json -Depth 20 | Set-Content $p -Encoding UTF8
-          # the updater feed is hardcoded in main.js as well
-          (Get-Content build/main.js -Raw).Replace('github.com/mye-svg/mye-med/releases/download/win-latest','github.com/mye-svg/mye-med-installers/releases/download/win-latest') | Set-Content build/main.js -NoNewline
-
+          $m = Join-Path $env:ROOT "main.js"
+          (Get-Content $m -Raw).Replace('github.com/mye-svg/mye-med/releases/download/win-latest','github.com/mye-svg/mye-med-installers/releases/download/win-latest') | Set-Content $m -NoNewline
       - name: Install and build
-        working-directory: build
+        shell: pwsh
         run: |
+          cd $env:ROOT
           npm install --no-audit --no-fund
           npx electron-builder --win --x64 --publish never
-
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
           name: win-${{ github.event.inputs.version }}
           path: |
-            build/dist/*.exe
-            build/dist/*.blockmap
-            build/dist/latest.yml
-
+            build/**/dist/*.exe
+            build/**/dist/*.blockmap
+            build/**/dist/latest.yml
       - name: Draft release (review before publishing)
         uses: softprops/action-gh-release@v2
         with:
@@ -65,18 +66,14 @@ jobs:
           name: MYE_N ${{ github.event.inputs.version }} (draft)
           draft: true
           files: |
-            build/dist/*.exe
-            build/dist/*.blockmap
-            build/dist/latest.yml
+            build/**/dist/*.exe
+            build/**/dist/*.blockmap
+            build/**/dist/latest.yml
 
-  # -------------------------------------------------------------------- APK
-  # Needs the Android project source in android/ (gradle + capacitor config + assets).
-  # Until that exists this job stops after the check step with a clear message.
   android:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
       - name: Check for the Android project
         id: check
         run: |
@@ -86,16 +83,13 @@ jobs:
             echo "ok=false" >> "$GITHUB_OUTPUT"
             echo "::warning::android/build.gradle not found - add the Android project source to android/ first"
           fi
-
       - uses: actions/setup-java@v4
         if: steps.check.outputs.ok == 'true'
         with:
           distribution: temurin
           java-version: "17"
-
       - uses: android-actions/setup-android@v3
         if: steps.check.outputs.ok == 'true'
-
       - name: Decode keystore
         if: steps.check.outputs.ok == 'true'
         run: |
@@ -106,7 +100,6 @@ jobs:
           keyAlias=${{ secrets.ANDROID_KEY_ALIAS }}
           keyPassword=${{ secrets.ANDROID_KEY_PASSWORD }}
           EOF
-
       - name: Set versionCode / versionName
         if: steps.check.outputs.ok == 'true'
         run: |
@@ -114,8 +107,6 @@ jobs:
           CODE=$(python3 -c "v='$V'.split('.');print(int(v[0])*10000+int(v[1])*100+int(v[2]))")
           sed -i "s/versionCode .*/versionCode $CODE/" android/app/build.gradle || true
           sed -i "s/versionName .*/versionName \"$V\"/" android/app/build.gradle || true
-          echo "versionCode=$CODE"
-
       - name: Build release APK
         if: steps.check.outputs.ok == 'true'
         working-directory: android
@@ -124,19 +115,9 @@ jobs:
           ./gradlew assembleRelease --no-daemon
           mkdir -p ../out
           cp app/build/outputs/apk/release/*.apk "../out/mye-med-android-${{ github.event.inputs.version }}.apk"
-
       - name: Upload APK
         if: steps.check.outputs.ok == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: apk-${{ github.event.inputs.version }}
           path: out/*.apk
-
-      - name: Draft release with the APK
-        if: steps.check.outputs.ok == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v${{ github.event.inputs.version }}
-          name: MYE_N ${{ github.event.inputs.version }} (draft)
-          draft: true
-          files: out/*.apk
