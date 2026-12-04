@@ -41,7 +41,7 @@ jobs:
           $j = Get-Content $p -Raw | ConvertFrom-Json
           $j.version = $v
           $j.build.win | Add-Member -NotePropertyName artifactName -NotePropertyValue ("MYE_N-windows-setup-{0}.exe" -f $v) -Force
-          $j.build.win | Add-Member -NotePropertyName signAndEditExecutable -NotePropertyValue $false -Force
+          
           $j | ConvertTo-Json -Depth 20 | Set-Content $p -Encoding UTF8
           $m = Join-Path $env:ROOT "main.js"
           (Get-Content $m -Raw).Replace('github.com/mye-svg/mye-med/releases/download/win-latest','github.com/mye-svg/mye-med-installers/releases/download/win-latest') | Set-Content $m -NoNewline
